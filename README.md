@@ -1,16 +1,43 @@
 # orderbook
 
-> A price-time priority limit order book and matching engine — the data
-> structure at the center of every exchange. Zero dependencies; the same
-> file runs in Node and the browser.
+> A limit order book and matching engine with price-time priority — the data
+> structure at the center of every exchange. A **C++17 performance core** and
+> a **JavaScript reference implementation** held to the same 12-case test
+> list. Zero dependencies in both.
 
 ![ci](https://github.com/ericsohel/orderbook/actions/workflows/ci.yml/badge.svg)
 
-**[Trade against it live →](https://ericsohel.com#orderbook)** — the demo on my
-site runs this exact engine, unminified, with a market maker and a noise
-trader providing liquidity in $ERIC.
+**[Trade against it live →](https://ericsohel.com#orderbook)** — the browser
+demo on my site runs the JS engine, unminified, with a market maker and a
+noise trader providing liquidity in $ERIC.
+
+## Performance — C++ engine
+
+Deterministic mixed workload (seeded): 60% limit orders around a drifting
+fair value, 25% cancels of random live orders, 15% market orders.
+
+```
+Apple M-series (arm64, clang -O3):
+  2,000,000 ops · 0.54 s · 3.7 M ops/s · 269 ns mean per op · 1.47 M fills
+```
+
+Reproduce with `make -C cpp bench`. CI runs the same benchmark on every push.
 
 ## Usage
+
+**C++** (header-only — `#include "cpp/orderbook.hpp"`):
+
+```cpp
+ob::OrderBook book;
+book.submit_limit(ob::Side::Sell, 101, 5);          // rests
+auto r = book.submit_limit(ob::Side::Buy, 103, 3);  // crosses
+// r.fills[0].price == 101 — the taker gets price improvement
+book.submit_market(ob::Side::Sell, 10);             // IOC, walks the bids
+book.cancel(r.order_id);
+book.best_bid(); book.best_ask(); book.mid(); book.depth(ob::Side::Buy);
+```
+
+**JavaScript** (`engine.js`, runs in Node and the browser):
 
 ```js
 import { OrderBook } from "./engine.js";
@@ -45,7 +72,7 @@ book.depth(10); // [[price, aggregatedQty], …] per side, best-first
 
 ## Design
 
-Levels are kept in two best-first sorted arrays (bids descending, asks
+Both implementations use the same layout: levels in two best-first sorted arrays (bids descending, asks
 ascending), each level a FIFO queue of orders. Binary search gives
 O(log L) level lookup/insert over L price levels; best-of-book is O(1);
 each fill is O(1) amortized. An id → location map makes cancels O(log L)
@@ -56,10 +83,11 @@ part of the engine.
 
 ## Tests
 
-Twelve `node:test` cases cover priority, FIFO-across-cancels, partial fills,
-price improvement, multi-level market sweeps, one-sided books, and input
-validation — run by CI on every push:
+The same twelve cases — priority, FIFO-across-cancels, partial fills, price
+improvement, multi-level market sweeps, one-sided books, input validation —
+run against both engines in CI on every push:
 
 ```bash
-npm test
+npm test          # JS reference implementation (node:test)
+make -C cpp test  # C++ engine (43 checks, -Wall -Wextra -Werror)
 ```
