@@ -1,0 +1,12 @@
+{
+  "name": "orderbook",
+  "version": "1.0.0",
+  "description": "A price-time priority limit order book and matching engine. Zero dependencies; the same file runs in Node and the browser.",
+  "type": "module",
+  "main": "engine.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "repository": "github:ericsohel/orderbook",
+  "license": "MIT"
+}
