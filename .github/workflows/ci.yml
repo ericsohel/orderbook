@@ -19,4 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -C cpp test
-      - run: make -C cpp bench
+      # A shared cloud runner has noisy neighbours and an unknown clock, so this
+      # is here to prove the benchmark still builds, runs, and passes its replay
+      # checks. The published numbers come from a quiet machine — see the
+      # methodology section in the README.
+      - name: Run benchmark (indicative only, not a published number)
+        run: make -C cpp bench
