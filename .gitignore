@@ -3,4 +3,5 @@ node_modules/
 
 # C++ build artifacts (cpp/Makefile)
 cpp/tests
+cpp/hist_tests
 cpp/bench_bin
