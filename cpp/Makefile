@@ -1,7 +1,15 @@
 CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror
 
-.PHONY: test bench clean
+# SAN=address or SAN=undefined rebuilds everything under a sanitizer, which
+# catches what a differential test cannot: reads of freed memory, signed
+# overflow, an iterator kept across a reallocation. Run `make clean` when
+# switching, since the binary names do not change with the flags.
+ifdef SAN
+CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer -g
+endif
+
+.PHONY: test bench fuzz fuzz-smoke clean
 
 test: tests hist_tests
 	./tests
@@ -19,5 +27,16 @@ bench: bench_bin
 bench_bin: bench.cpp orderbook.hpp hist.hpp
 	$(CXX) $(CXXFLAGS) -O3 -DNDEBUG bench.cpp -o bench_bin
 
+fuzz: fuzz_bin
+	./fuzz_bin
+
+# Seconds, not minutes: enough to prove a sanitizer build works before the long
+# runs, and short enough to sit in front of every commit.
+fuzz-smoke: fuzz_bin
+	./fuzz_bin --ops 20000
+
+fuzz_bin: fuzz.cpp orderbook.hpp reference.hpp
+	$(CXX) $(CXXFLAGS) -O2 fuzz.cpp -o fuzz_bin
+
 clean:
-	rm -f tests hist_tests bench_bin
+	rm -f tests hist_tests bench_bin fuzz_bin
