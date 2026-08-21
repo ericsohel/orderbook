@@ -5,3 +5,6 @@ node_modules/
 cpp/tests
 cpp/hist_tests
 cpp/bench_bin
+cpp/fuzz_bin
+# Debug-info bundles left by the sanitizer builds (-g)
+cpp/*.dSYM/

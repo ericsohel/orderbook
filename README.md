@@ -135,3 +135,44 @@ make -C cpp test  # C++ engine (43 checks) + histogram (263 checks)
 Both C++ suites build with `-Wall -Wextra -Werror`. The histogram behind the
 latency numbers is tested separately from the case list above: a benchmark
 whose instrument quietly misreports is worse than one that does not exist.
+
+### Differential fuzzing
+
+Twelve cases are twelve cases. `make -C cpp fuzz` generates a seeded op stream
+under five workload profiles — calm quoting, a crossing storm into a thin book,
+six thousand orders queued across just two prices, a stream where two ops in
+five are cancels with a third of those aimed at dead ids, and a book with more
+than two hundred live levels a side — and after **every op** compares three
+things:
+
+- **the engine against `reference.hpp`**, a verbatim copy of the book frozen
+  before any optimization and kept naive on purpose: order ids, every field of
+  every fill, rested quantity, cancel return values, best bid and ask, spread,
+  mid, and the full depth of both sides;
+- **the engine against a ledger** the generator keeps in a different shape
+  (aggregate quantity per price, not a queue), which still catches a bug that
+  lands in both implementations at once;
+- **the engine against the facts any book must satisfy** — uncrossed, levels in
+  best-first order, no level left behind with nothing on it.
+
+A failure prints the seed, and `--seed` replays the run exactly. The generator
+is a hand-rolled splitmix64 rather than `<random>`, whose distributions are not
+specified to produce the same sequence across standard libraries — a seed that
+does not reproduce is worse than no seed at all.
+
+The fuzzer itself was checked by injecting bugs into a scratch copy of the
+engine, not by trusting that it passes. A FIFO turned into a LIFO is caught at
+op 31, on the fill stream, while both depth dumps still agree; an emptied level
+left on the book at op 4; a crossing comparison off by one at op 43. Injected
+into *both* books at once, where the oracle is no help, the ledger still catches
+them — at op 4 and at op 14.
+
+```
+Apple M5 (arm64), Apple clang 21, -O2:
+
+  50,000,000 ops across the five profiles · 28.0M fills · no divergence · 208s
+```
+
+CI runs 2M ops on a fresh seed every push — so the net widens with each one
+rather than re-testing a fixed stream — alongside ASan and UBSan builds of both
+test suites and a fuzz smoke.
