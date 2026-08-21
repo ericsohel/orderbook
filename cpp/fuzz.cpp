@@ -11,21 +11,30 @@
 // thousandth is a puzzle. On a mismatch the run prints the seed, the profile,
 // the op index, the op itself and both books, and stops.
 //
+// Three checks, not one. The engine against the oracle, which catches drift in
+// what matching means. The engine against the generator's own ledger of what it
+// sent, which catches both of them being wrong together. And the engine against
+// the facts any book must satisfy — uncrossed, best-first, no level left behind
+// with nothing on it — which is the only one of the three that needs no second
+// opinion at all.
+//
 // The generator uses its own splitmix64 rather than <random>: the distributions
 // in <random> are not specified to produce identical sequences across standard
 // libraries, so a seed printed by a failure on this laptop would replay as a
 // different run in Linux CI — which is the only reason to print it.
 //
-// Today the oracle is a byte-for-byte copy of the engine, so a divergence here
-// would mean a miscompile. That is the intended state: the net is built before
-// M3 moves the engine, because a correctness net that arrives with the change
-// it was meant to catch is worth nothing. What can fail today is the sanitizer
-// build, which fuzzes for undefined behaviour rather than for wrong answers.
+// Today the oracle is a byte-for-byte copy of the engine, so that comparison
+// cannot fail short of a miscompile. That is the intended state: the net is
+// built before M3 moves the engine, because a correctness net that arrives with
+// the change it was meant to catch is worth nothing. The ledger, the structural
+// checks and the sanitizer builds are what can find a bug in the engine as it
+// stands today.
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -108,8 +117,102 @@ struct Op {
   uint64_t target;
 };
 
+// ── the generator's ledger ───────────────────────────────────────────────────
+
+// Every order the generator sent that rested, less every fill and cancel it saw
+// reported back — an account of the book kept in a different shape (aggregate
+// per price, not a queue) from either implementation.
+//
+// The oracle proves the engine still agrees with itself. The ledger proves both
+// agree with the orders they were actually given, which is the only check here
+// that can fail while the oracle is still a copy of the engine.
+//
+// It doubles as the cancel sampler. Orders also leave by being filled, which a
+// blind sampler cannot see, so without this ~97% of cancels miss and the
+// profile quietly stops testing cancel at all.
+class Ledger {
+ public:
+  void rest(uint64_t id, ob::Side side, int64_t price, int64_t qty) {
+    orders_.emplace(id, Resting{side, price, qty});
+    levels_(side)[price] += qty;
+    live_.push_back(id);
+  }
+
+  // Non-null names what went wrong: the engine filled an order the ledger never
+  // rested, or filled more of one than was left on it. Neither is a surprise to
+  // absorb quietly.
+  const char* fill(uint64_t maker_id, int64_t qty) {
+    const auto it = orders_.find(maker_id);
+    if (it == orders_.end()) return "fill against an order the ledger never rested";
+    if (qty > it->second.qty) return "fill larger than the order had left";
+    take(it, qty);
+    return nullptr;
+  }
+
+  // Whether the id was resting — the value the engine's cancel has to return.
+  bool cancel(uint64_t id) {
+    const auto it = orders_.find(id);
+    if (it == orders_.end()) return false;
+    take(it, it->second.qty);
+    return true;
+  }
+
+  // Draws sampled ids until one is still resting, dropping the dead as it goes.
+  // Returns 0 once nothing is left to cancel.
+  uint64_t take_live(Rng& rng) {
+    while (!live_.empty()) {
+      const size_t at = static_cast<size_t>(rng.below(live_.size()));
+      const uint64_t id = live_[at];
+      live_[at] = live_.back();
+      live_.pop_back();
+      if (orders_.count(id) != 0) return id;
+    }
+    return 0;
+  }
+
+  size_t resting() const { return orders_.size(); }
+
+  std::vector<std::pair<int64_t, int64_t>> depth(ob::Side side) const {
+    const auto& book = side == ob::Side::Buy ? bids_ : asks_;
+    std::vector<std::pair<int64_t, int64_t>> out;
+    out.reserve(book.size());
+    if (side == ob::Side::Buy) {
+      for (auto it = book.rbegin(); it != book.rend(); ++it) out.emplace_back(it->first, it->second);
+    } else {
+      for (const auto& lvl : book) out.emplace_back(lvl.first, lvl.second);
+    }
+    return out;
+  }
+
+ private:
+  struct Resting {
+    ob::Side side;
+    int64_t price;
+    int64_t qty;
+  };
+  using Orders = std::unordered_map<uint64_t, Resting>;
+
+  std::map<int64_t, int64_t>& levels_(ob::Side side) {
+    return side == ob::Side::Buy ? bids_ : asks_;
+  }
+
+  void take(Orders::iterator it, int64_t qty) {
+    auto& book = levels_(it->second.side);
+    const auto lvl = book.find(it->second.price);
+    lvl->second -= qty;
+    if (lvl->second == 0) book.erase(lvl);
+    it->second.qty -= qty;
+    if (it->second.qty == 0) orders_.erase(it);
+  }
+
+  Orders orders_;
+  std::map<int64_t, int64_t> bids_;  // price -> resting qty, ascending
+  std::map<int64_t, int64_t> asks_;
+  std::vector<uint64_t> live_;  // sampling pool; holds ids that are already gone
+};
+
 // ── comparison ───────────────────────────────────────────────────────────────
-// Both return the name of the first thing the two disagree on, or nullptr.
+// All three return the name of the first thing that disagrees, or nullptr.
 
 const char* result_diff(const ob::SubmitResult& e, const obref::SubmitResult& o) {
   if (e.order_id != o.order_id) return "order id";
@@ -127,21 +230,39 @@ const char* result_diff(const ob::SubmitResult& e, const obref::SubmitResult& o)
   return nullptr;
 }
 
-const char* book_diff(const ob::OrderBook& e, const obref::OrderBook& o) {
+// Structural facts any book must satisfy whatever it was asked to do. The
+// oracle cannot catch a violation of these — it is the same code, so it would
+// break the same way — which is why they are checked against the engine
+// directly rather than by comparison.
+const char* shape_diff(const std::vector<std::pair<int64_t, int64_t>>& d, ob::Side side) {
+  for (size_t i = 0; i < d.size(); ++i) {
+    if (d[i].second <= 0) return "level with no size left on it";
+    if (i == 0) continue;
+    const bool ordered = side == ob::Side::Buy ? d[i].first < d[i - 1].first
+                                               : d[i].first > d[i - 1].first;
+    if (!ordered) return "levels out of best-first order";
+  }
+  return nullptr;
+}
+
+const char* state_diff(const ob::OrderBook& e, const obref::OrderBook& o, const Ledger& ledger) {
   if (e.best_bid() != o.best_bid()) return "best bid";
   if (e.best_ask() != o.best_ask()) return "best ask";
   if (e.spread() != o.spread()) return "spread";
   if (e.mid() != o.mid()) return "mid";
+  const auto bid = e.best_bid(), ask = e.best_ask();
+  if (bid && ask && *bid >= *ask) return "crossed book";
+
   for (const ob::Side side : {ob::Side::Buy, ob::Side::Sell}) {
+    const bool buy = side == ob::Side::Buy;
     const size_t levels = e.level_count(side);
-    if (levels != o.level_count(mirror(side))) {
-      return side == ob::Side::Buy ? "bid level count" : "ask level count";
-    }
+    if (levels != o.level_count(mirror(side))) return buy ? "bid level count" : "ask level count";
     // The whole side, not the top ten: a book that is right at the touch and
     // wrong six levels down is a book that will be wrong at the touch later.
-    if (e.depth(side, levels) != o.depth(mirror(side), levels)) {
-      return side == ob::Side::Buy ? "bid depth" : "ask depth";
-    }
+    const auto depth = e.depth(side, levels);
+    if (depth != o.depth(mirror(side), levels)) return buy ? "bid depth" : "ask depth";
+    if (depth != ledger.depth(side)) return buy ? "bid depth vs ledger" : "ask depth vs ledger";
+    if (const char* what = shape_diff(depth, side)) return what;
   }
   return nullptr;
 }
@@ -209,34 +330,9 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
   ob::OrderBook engine;
   obref::OrderBook oracle;
 
-  // What the generator believes is still on the book. Orders also leave by
-  // being filled, which the sampler cannot see, so `live` accumulates ids that
-  // are already gone and they are discarded on the way out. Without this ~97%
-  // of cancels miss and the profile quietly stops testing cancel at all.
-  std::unordered_map<uint64_t, int64_t> resting;
-  std::vector<uint64_t> live;
+  Ledger ledger;
   uint64_t issued = 0;
   int64_t fair = 10'000;
-
-  const auto consume_fills = [&](const std::vector<ob::Fill>& fills) {
-    for (const auto& f : fills) {
-      const auto it = resting.find(f.maker_id);
-      if (it == resting.end()) continue;
-      it->second -= f.qty;
-      if (it->second <= 0) resting.erase(it);
-    }
-  };
-
-  const auto take_resting_id = [&]() -> uint64_t {
-    while (!live.empty()) {
-      const size_t at = static_cast<size_t>(rng.below(live.size()));
-      const uint64_t id = live[at];
-      live[at] = live.back();
-      live.pop_back();
-      if (resting.count(id) != 0) return id;
-    }
-    return 0;
-  };
 
   const auto t0 = Clock::now();
   for (long long i = 0; i < ops; ++i) {
@@ -248,7 +344,7 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
     if (roll < p.limit_pct) {
       op.kind = Kind::Limit;
       op.side = (rng.next() & 1) ? ob::Side::Buy : ob::Side::Sell;
-      const bool over = resting.size() > p.target_resting;
+      const bool over = ledger.resting() > p.target_resting;
       const bool aggressive = rng.pct() < (over ? kDrainCrossPct : p.cross_pct);
       // Reach matters as much as frequency. An aggressive order that only ever
       // takes the touch cannot drain a book quoted `band` ticks deep — the
@@ -269,7 +365,7 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
       // issued: already filled, already cancelled, or never resting. The
       // not-found path is a return value both books have to agree on too.
       const bool stale = rng.pct() < p.stale_pct;
-      op.target = stale ? 0 : take_resting_id();
+      op.target = stale ? 0 : ledger.take_live(rng);
       if (op.target == 0) op.target = issued == 0 ? 1 : 1 + rng.below(issued);
     } else {
       op.kind = Kind::Market;
@@ -278,6 +374,7 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
     }
 
     if (op.kind == Kind::Cancel) {
+      const bool expected = ledger.cancel(op.target);
       const bool hit = engine.cancel(op.target);
       const bool oracle_hit = oracle.cancel(op.target);
       ++out->cancels_tried;
@@ -285,10 +382,11 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
         report(p, seed, i, op, "cancel return value", engine, oracle);
         return false;
       }
-      if (hit) {
-        resting.erase(op.target);
-        ++out->cancels_hit;
+      if (hit != expected) {
+        report(p, seed, i, op, "cancel return value vs ledger", engine, oracle);
+        return false;
       }
+      if (hit) ++out->cancels_hit;
     } else {
       const auto e = op.kind == Kind::Limit ? engine.submit_limit(op.side, op.price, op.qty)
                                             : engine.submit_market(op.side, op.qty);
@@ -300,15 +398,17 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
         report(p, seed, i, op, what, engine, oracle);
         return false;
       }
-      consume_fills(e.fills);
-      out->fills += static_cast<long long>(e.fills.size());
-      if (e.rested_qty > 0) {
-        resting.emplace(e.order_id, e.rested_qty);
-        live.push_back(e.order_id);
+      for (const auto& f : e.fills) {
+        if (const char* what = ledger.fill(f.maker_id, f.qty)) {
+          report(p, seed, i, op, what, engine, oracle);
+          return false;
+        }
       }
+      out->fills += static_cast<long long>(e.fills.size());
+      if (e.rested_qty > 0) ledger.rest(e.order_id, op.side, op.price, e.rested_qty);
     }
 
-    if (const char* what = book_diff(engine, oracle)) {
+    if (const char* what = state_diff(engine, oracle, ledger)) {
       report(p, seed, i, op, what, engine, oracle);
       return false;
     }
@@ -317,7 +417,7 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
 
   out->bid_levels = engine.level_count(ob::Side::Buy);
   out->ask_levels = engine.level_count(ob::Side::Sell);
-  out->resting = resting.size();
+  out->resting = ledger.resting();
   return true;
 }
 
