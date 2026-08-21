@@ -25,3 +25,31 @@ jobs:
       # methodology section in the README.
       - name: Run benchmark (indicative only, not a published number)
         run: make -C cpp bench
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Two million ops across five profiles against the frozen oracle, on a
+      # seed that is different every run: a push that goes red here has found
+      # something no earlier push covered. The seed prints at the top of the
+      # output and replays the run exactly, so a one-off failure is still a
+      # reproducible one.
+      - name: Differential fuzz (2M ops, fresh seed)
+        run: make -C cpp fuzz
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false  # one sanitizer's finding should not hide the other's
+      matrix:
+        san: [address, undefined]
+    steps:
+      - uses: actions/checkout@v4
+      # The differential net asks whether the book is still right. These ask
+      # whether it was right by accident: a read past a level that has been
+      # erased, a signed overflow the optimizer is entitled to assume can never
+      # happen. Both builds are several times slower than the plain one, so the
+      # fuzz run here is a smoke test and the long runs stay local.
+      - name: Tests and fuzz smoke under ${{ matrix.san }}
+        run: make -C cpp SAN=${{ matrix.san }} test fuzz-smoke

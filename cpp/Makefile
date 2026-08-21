@@ -5,8 +5,12 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror
 # catches what a differential test cannot: reads of freed memory, signed
 # overflow, an iterator kept across a reallocation. Run `make clean` when
 # switching, since the binary names do not change with the flags.
+#
+# -fno-sanitize-recover matters more than it looks: UBSan's default is to print
+# a diagnostic and carry on with a zero exit status, which in CI is a green tick
+# over a real finding.
 ifdef SAN
-CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer -g
+CXXFLAGS += -fsanitize=$(SAN) -fno-sanitize-recover=all -fno-omit-frame-pointer -g
 endif
 
 .PHONY: test bench fuzz fuzz-smoke clean
