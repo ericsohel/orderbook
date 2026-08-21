@@ -56,8 +56,9 @@ obref::Side mirror(ob::Side s) {
 
 // splitmix64: ten lines, no state beyond a uint64, and byte-identical output on
 // every platform. Reproducibility is the feature being bought here, not
-// statistical quality — the modulo bias in below() is one part in 2^57 at these
-// bounds, which no order book can tell from uniform.
+// statistical quality. below() takes a modulo, which skews the low residues by
+// at most n/2^64 — under one part in 2^40 at the largest bound drawn here, and
+// a workload generator has no use for the rejection loop that would fix it.
 class Rng {
  public:
   explicit Rng(uint64_t seed) : s_(seed) {}
