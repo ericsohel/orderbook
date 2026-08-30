@@ -158,6 +158,20 @@ class Ledger {
     return true;
   }
 
+  // Re-arm an id for sampling after an event that left the order resting.
+  void keep(uint64_t id) { live_.push_back(id); }
+
+  struct Position {
+    ob::Side side;
+    int64_t price;
+    int64_t qty;
+  };
+  std::optional<Position> position(uint64_t id) const {
+    const auto it = orders_.find(id);
+    if (it == orders_.end()) return std::nullopt;
+    return Position{it->second.side, it->second.price, it->second.qty};
+  }
+
   // Draws sampled ids until one is still resting, dropping the dead as it goes.
   // Returns 0 once nothing is left to cancel.
   uint64_t take_live(Rng& rng) {
@@ -246,7 +260,10 @@ const char* shape_diff(const std::vector<std::pair<int64_t, int64_t>>& d, ob::Si
   return nullptr;
 }
 
-const char* state_diff(const ob::MatchingEngine& e, const obref::OrderBook& o, const Ledger& ledger) {
+// Templated over the engine side: op mode compares the matching engine, event
+// mode compares the bare book. Both expose the same query surface.
+template <typename EngineT>
+const char* state_diff(const EngineT& e, const obref::OrderBook& o, const Ledger& ledger) {
   if (e.best_bid() != o.best_bid()) return "best bid";
   if (e.best_ask() != o.best_ask()) return "best ask";
   if (e.spread() != o.spread()) return "spread";
@@ -300,8 +317,9 @@ void describe(const Op& op) {
   }
 }
 
-void report(const Profile& p, uint64_t seed, long long index, const Op& op, const char* what,
-            const ob::MatchingEngine& e, const obref::OrderBook& o) {
+template <typename OpT, typename EngineT>
+void report(const Profile& p, uint64_t seed, long long index, const OpT& op, const char* what,
+            const EngineT& e, const obref::OrderBook& o) {
   std::fprintf(stderr, "\nDIVERGENCE     profile %s, op %lld: %s\n", p.name, index, what);
   std::fprintf(stderr, "  replay       ./fuzz_bin --seed %llu --profile %s\n",
                static_cast<unsigned long long>(seed), p.name);
@@ -422,10 +440,202 @@ bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profil
   return true;
 }
 
+// ── event mode ───────────────────────────────────────────────────────────────
+// The op-mode profiles above only reach the book's event API through the
+// engine's own decisions, which never produce a reduce, a replace, or a
+// refusable event. This mode plays the exchange instead: it drives the API
+// directly — adds with chosen ids, partial executes, reduces, deletes,
+// replaces, and a deliberate share of events the book must refuse — against
+// the oracle's independent naive implementation and the ledger.
+//
+// Like an exchange, the generator never rests or re-prices an order that
+// would cross the book (upstream matching would have traded it instead), so
+// the uncrossed structural check stays meaningful in this mode too.
+
+struct EventOp {
+  char kind;        // 'A' add, 'E' execute, 'X' reduce, 'D' delete, 'U' replace
+  uint64_t id;
+  uint64_t new_id;  // replace only
+  ob::Side side;    // add only
+  int64_t price;    // add and replace
+  int64_t qty;      // all but delete
+};
+
+void describe(const EventOp& op) {
+  const char* side = op.side == ob::Side::Buy ? "buy" : "sell";
+  switch (op.kind) {
+    case 'A':
+      std::fprintf(stderr, "  op %14s add id %llu %s %lld x %lld\n", "",
+                   static_cast<unsigned long long>(op.id), side,
+                   static_cast<long long>(op.price), static_cast<long long>(op.qty));
+      break;
+    case 'U':
+      std::fprintf(stderr, "  op %14s replace id %llu -> %llu %lld x %lld\n", "",
+                   static_cast<unsigned long long>(op.id),
+                   static_cast<unsigned long long>(op.new_id),
+                   static_cast<long long>(op.price), static_cast<long long>(op.qty));
+      break;
+    default:
+      std::fprintf(stderr, "  op %14s %c id %llu x %lld\n", "", op.kind,
+                   static_cast<unsigned long long>(op.id), static_cast<long long>(op.qty));
+      break;
+  }
+}
+
+const Profile kEventProfile = {
+    "events", "the event API driven directly: add, execute, reduce, delete, replace", 0, 0,
+    12, 0, 10, 20, 0};
+
+bool run_event_profile(long long ops, uint64_t seed, uint64_t profile_seed, Stats* out) {
+  const Profile& p = kEventProfile;
+  Rng rng(profile_seed);
+  ob::OrderBook book;
+  obref::OrderBook oracle;
+  Ledger ledger;
+  uint64_t next_id = 1;
+  int64_t fair = 10'000;
+
+  const auto t0 = Clock::now();
+  for (long long i = 0; i < ops; ++i) {
+    const int roll = rng.pct();
+    fair += rng.span(3) - 1;
+    if (fair < 100) fair = 100;
+
+    // An uncrossable price for `side`, quoted near fair but clamped inside the
+    // touch the way an exchange's own matching would guarantee.
+    const auto quote = [&](ob::Side side) -> int64_t {
+      int64_t price = side == ob::Side::Buy ? fair - rng.span(p.band) : fair + rng.span(p.band);
+      const auto bid = book.best_bid(), ask = book.best_ask();
+      if (side == ob::Side::Buy && ask) price = std::min(price, *ask - 1);
+      if (side == ob::Side::Sell && bid) price = std::max(price, *bid + 1);
+      return price > 0 ? price : 1;
+    };
+    const bool stale = rng.pct() < p.stale_pct;
+
+    // Adds and removals are independent rates here too, and event mode has no
+    // crossing to eat the book, so without a restoring force it grows all run —
+    // and every extra resting order is oracle scan cost. Over target, most of
+    // the add share turns into deletes.
+    constexpr size_t kEventTargetResting = 8'000;
+    const int add_cut = ledger.resting() > kEventTargetResting ? 15 : 45;
+
+    EventOp op{};
+    if (roll < add_cut) {
+      op.kind = 'A';
+      // A slice of adds reuse a live id, which both books must refuse.
+      op.id = stale ? ledger.take_live(rng) : 0;
+      const bool dup = op.id != 0;
+      if (dup) ledger.keep(op.id);
+      if (!dup) op.id = next_id++;
+      op.side = (rng.next() & 1) ? ob::Side::Buy : ob::Side::Sell;
+      op.price = quote(op.side);
+      op.qty = 1 + rng.span(p.max_qty);
+
+      const bool e = book.add_resting(op.id, op.side, op.price, op.qty);
+      const bool o = oracle.add_resting(op.id, mirror(op.side), op.price, op.qty);
+      if (e != o) {
+        report(p, seed, i, op, "add_resting return value", book, oracle);
+        return false;
+      }
+      if (e == dup) {
+        report(p, seed, i, op, dup ? "duplicate add accepted" : "fresh add refused", book, oracle);
+        return false;
+      }
+      if (e) ledger.rest(op.id, op.side, op.price, op.qty);
+    } else if (roll < add_cut + 25) {
+      op.kind = roll < add_cut + 15 ? 'E' : 'X';
+      op.id = stale ? 0 : ledger.take_live(rng);
+      const auto pos = ledger.position(op.id);
+      if (op.id == 0) op.id = next_id + rng.below(next_id);  // never issued or long dead
+      // Live target: usually a legal quantity, sometimes one share too many,
+      // which the book must refuse without touching the order.
+      const bool over = pos && rng.pct() < 10;
+      op.qty = pos ? (over ? pos->qty + 1 + rng.span(5) : 1 + rng.span(pos->qty)) : 1 + rng.span(p.max_qty);
+
+      const bool expect = pos.has_value() && !over;
+      bool e, o;
+      if (op.kind == 'E') {
+        const auto ep = book.execute(op.id, op.qty);
+        const auto op_ = oracle.execute(op.id, op.qty);
+        if (ep != op_) {
+          report(p, seed, i, op, "execute price", book, oracle);
+          return false;
+        }
+        e = ep.has_value();
+        o = op_.has_value();
+        if (e && *ep != pos->price) {
+          report(p, seed, i, op, "execute price vs ledger", book, oracle);
+          return false;
+        }
+      } else {
+        e = book.reduce(op.id, op.qty);
+        o = oracle.reduce(op.id, op.qty);
+      }
+      if (e != o || e != expect) {
+        report(p, seed, i, op, op.kind == 'E' ? "execute outcome" : "reduce outcome", book, oracle);
+        return false;
+      }
+      if (e) {
+        ++out->fills;
+        if (const char* what = ledger.fill(op.id, op.qty)) {
+          report(p, seed, i, op, what, book, oracle);
+          return false;
+        }
+      }
+      if (pos && ledger.position(op.id)) ledger.keep(op.id);  // still resting — re-arm
+    } else if (roll < 85) {
+      op.kind = 'D';
+      op.id = stale ? 0 : ledger.take_live(rng);
+      if (op.id == 0) op.id = next_id + rng.below(next_id);
+      const bool expect = ledger.cancel(op.id);
+      const bool e = book.remove(op.id);
+      const bool o = oracle.remove(op.id);
+      ++out->cancels_tried;
+      if (e != o || e != expect) {
+        report(p, seed, i, op, "remove return value", book, oracle);
+        return false;
+      }
+      if (e) ++out->cancels_hit;
+    } else {
+      op.kind = 'U';
+      op.id = stale ? 0 : ledger.take_live(rng);
+      const auto pos = ledger.position(op.id);
+      if (op.id == 0) op.id = next_id + rng.below(next_id);
+      op.new_id = next_id++;
+      op.side = pos ? pos->side : ob::Side::Buy;
+      op.price = quote(op.side);
+      op.qty = 1 + rng.span(p.max_qty);
+
+      const bool e = book.replace(op.id, op.new_id, op.price, op.qty);
+      const bool o = oracle.replace(op.id, op.new_id, op.price, op.qty);
+      if (e != o || e != pos.has_value()) {
+        report(p, seed, i, op, "replace return value", book, oracle);
+        return false;
+      }
+      if (e) {
+        ledger.cancel(op.id);
+        ledger.rest(op.new_id, op.side, op.price, op.qty);
+      }
+    }
+
+    if (const char* what = state_diff(book, oracle, ledger)) {
+      report(p, seed, i, op, what, book, oracle);
+      return false;
+    }
+  }
+  out->secs = secs_between(t0, Clock::now());
+
+  out->bid_levels = book.level_count(ob::Side::Buy);
+  out->ask_levels = book.level_count(ob::Side::Sell);
+  out->resting = ledger.resting();
+  return true;
+}
+
 void usage(const char* argv0) {
   std::fprintf(stderr, "usage: %s [--ops N] [--seed S] [--profile NAME]\n", argv0);
   std::fprintf(stderr, "profiles:\n");
   for (const auto& p : kProfiles) std::fprintf(stderr, "  %-9s %s\n", p.name, p.what);
+  std::fprintf(stderr, "  %-9s %s\n", kEventProfile.name, kEventProfile.what);
 }
 
 }  // namespace
@@ -487,6 +697,20 @@ int main(int argc, char** argv) {
     std::printf("  %-9s %10lld %11lld %8lld/%-6lld %4zu/%-4zu %9zu %7.2fs %8.2f\n", p.name, ops,
                 s.fills, s.cancels_hit, s.cancels_tried, s.bid_levels, s.ask_levels, s.resting,
                 s.secs, static_cast<double>(ops) / s.secs / 1e6);
+    std::fflush(stdout);
+    total_ops += ops;
+    total_secs += s.secs;
+  }
+
+  if (only == nullptr || std::strcmp(only, kEventProfile.name) == 0) {
+    ran_any = true;
+    const uint64_t profile_seed =
+        Rng(seed ^ (0x9E3779B97F4A7C15ull * (kProfileCount + 1))).next();
+    Stats s;
+    if (!run_event_profile(ops, seed, profile_seed, &s)) return 1;
+    std::printf("  %-9s %10lld %11lld %8lld/%-6lld %4zu/%-4zu %9zu %7.2fs %8.2f\n",
+                kEventProfile.name, ops, s.fills, s.cancels_hit, s.cancels_tried, s.bid_levels,
+                s.ask_levels, s.resting, s.secs, static_cast<double>(ops) / s.secs / 1e6);
     std::fflush(stdout);
     total_ops += ops;
     total_secs += s.secs;
