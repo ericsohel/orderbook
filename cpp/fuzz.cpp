@@ -39,7 +39,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "orderbook.hpp"
+#include "matching.hpp"
 #include "reference.hpp"
 
 namespace {
@@ -246,7 +246,7 @@ const char* shape_diff(const std::vector<std::pair<int64_t, int64_t>>& d, ob::Si
   return nullptr;
 }
 
-const char* state_diff(const ob::OrderBook& e, const obref::OrderBook& o, const Ledger& ledger) {
+const char* state_diff(const ob::MatchingEngine& e, const obref::OrderBook& o, const Ledger& ledger) {
   if (e.best_bid() != o.best_bid()) return "best bid";
   if (e.best_ask() != o.best_ask()) return "best ask";
   if (e.spread() != o.spread()) return "spread";
@@ -301,7 +301,7 @@ void describe(const Op& op) {
 }
 
 void report(const Profile& p, uint64_t seed, long long index, const Op& op, const char* what,
-            const ob::OrderBook& e, const obref::OrderBook& o) {
+            const ob::MatchingEngine& e, const obref::OrderBook& o) {
   std::fprintf(stderr, "\nDIVERGENCE     profile %s, op %lld: %s\n", p.name, index, what);
   std::fprintf(stderr, "  replay       ./fuzz_bin --seed %llu --profile %s\n",
                static_cast<unsigned long long>(seed), p.name);
@@ -328,7 +328,7 @@ struct Stats {
 bool run_profile(const Profile& p, long long ops, uint64_t seed, uint64_t profile_seed,
                  Stats* out) {
   Rng rng(profile_seed);
-  ob::OrderBook engine;
+  ob::MatchingEngine engine;
   obref::OrderBook oracle;
 
   Ledger ledger;

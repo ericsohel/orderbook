@@ -1,29 +1,30 @@
 #pragma once
-// A limit order book with price-time priority matching.
+// A limit order book: pure price-time structure, no matching policy.
 //
-// C++17, header-only, zero dependencies. Mirrors the semantics of engine.js
-// (the JavaScript reference implementation that powers the live browser demo
-// at ericsohel.com) — the two are tested against the same case list.
+// C++17, header-only, zero dependencies. This class holds resting orders and
+// answers queries; it neither assigns ids nor decides when orders trade. Those
+// decisions arrive as *events* — add_resting, execute, reduce, remove,
+// replace — the same vocabulary an exchange feed delivers, which is what lets
+// one book serve both the matching engine (matching.hpp produces these events)
+// and an ITCH replay (the feed delivers them). See DESIGN.md.
 //
 // Invariants:
-//  - Price priority: better-priced resting orders always fill first.
-//  - Time priority: strict FIFO within a price level, preserved across cancels.
-//  - Price improvement: every trade executes at the resting (maker) price.
-//  - Market orders are immediate-or-cancel: fill what the book has, drop the rest.
+//  - Levels are best-first: bids descending, asks ascending.
+//  - Strict FIFO within a price level, preserved across cancels and reduces.
+//  - No empty level survives an event; no order rests with qty <= 0.
 //
-// Design: levels live in two best-first sorted vectors (bids descending,
-// asks ascending) for cache-friendly scans; std::lower_bound gives O(log L)
-// level lookup/insert over L price levels; best-of-book is O(1); each fill is
-// O(1) amortized. An id -> (side, price) map makes cancels O(log L + K) for a
-// K-deep level instead of a full book scan. Erasing an exhausted best level
-// from the vector front is O(L), which stays cheap because L (distinct live
-// price levels) is small in practice — measured in the benchmark.
+// Design: levels live in two best-first sorted vectors for cache-friendly
+// scans; std::lower_bound gives O(log L) level lookup/insert over L price
+// levels; best-of-book is O(1). An id -> (side, price) map locates an order
+// for the by-id events in O(log L + K) for a K-deep level. Erasing an
+// exhausted best level from the vector front is O(L), which stays cheap
+// because L (distinct live price levels) is small in practice — measured in
+// the benchmark.
 
 #include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <optional>
-#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,20 +35,6 @@ enum class Side : uint8_t { Buy, Sell };
 
 inline Side opposite(Side s) { return s == Side::Buy ? Side::Sell : Side::Buy; }
 
-struct Fill {
-  int64_t price;      // maker price — the taker gets price improvement
-  int64_t qty;
-  Side taker_side;
-  uint64_t maker_id;
-  uint64_t taker_id;
-};
-
-struct SubmitResult {
-  uint64_t order_id = 0;
-  std::vector<Fill> fills;
-  int64_t rested_qty = 0;
-};
-
 class OrderBook {
  public:
   struct Open {
@@ -57,6 +44,12 @@ class OrderBook {
   struct Level {
     int64_t price;
     std::deque<Open> orders;  // FIFO: oldest order at the front
+  };
+  /** The oldest order at the best price — what a taker meets first. */
+  struct Top {
+    uint64_t id;
+    int64_t price;
+    int64_t qty;
   };
 
   // ── queries ────────────────────────────────────────────────────────────────
@@ -85,6 +78,28 @@ class OrderBook {
     return (static_cast<double>(*a) + static_cast<double>(*b)) / 2.0;
   }
 
+  std::optional<Top> front(Side side) const {
+    const auto& book = side == Side::Buy ? bids_ : asks_;
+    if (book.empty()) return std::nullopt;
+    const Level& lvl = book.front();
+    const Open& o = lvl.orders.front();
+    return Top{o.id, lvl.price, o.qty};
+  }
+
+  /** Remaining shares on a resting order, if it is resting at all. */
+  std::optional<int64_t> order_qty(uint64_t id) const {
+    const auto loc = locate_.find(id);
+    if (loc == locate_.end()) return std::nullopt;
+    const auto& book = loc->second.first == Side::Buy ? bids_ : asks_;
+    for (const auto& lvl : book) {
+      if (lvl.price != loc->second.second) continue;
+      for (const auto& o : lvl.orders) {
+        if (o.id == id) return o.qty;
+      }
+    }
+    return std::nullopt;
+  }
+
   /** Aggregated size per price level, best-first. */
   std::vector<std::pair<int64_t, int64_t>> depth(Side side, size_t levels = 10) const {
     const auto& book = side == Side::Buy ? bids_ : asks_;
@@ -102,88 +117,101 @@ class OrderBook {
     return (side == Side::Buy ? bids_ : asks_).size();
   }
 
-  // ── orders ─────────────────────────────────────────────────────────────────
+  // ── events ─────────────────────────────────────────────────────────────────
+  // Malformed events are refused, not absorbed: a false / nullopt return means
+  // the book did not change. The caller decides whether that is an error (the
+  // matching engine treats its own bookkeeping going wrong as impossible; an
+  // ITCH replay counts it as a feed-integrity violation).
 
-  SubmitResult submit_limit(Side side, int64_t price, int64_t qty) {
-    if (price <= 0) throw std::invalid_argument("limit orders need a positive price");
-    return submit(side, /*is_market=*/false, price, qty);
-  }
-
-  SubmitResult submit_market(Side side, int64_t qty) {
-    return submit(side, /*is_market=*/true, /*price=*/0, qty);
-  }
-
-  /** Cancel a resting order by id. Returns true if found and removed. */
-  bool cancel(uint64_t id) {
-    auto loc = locate_.find(id);
-    if (loc == locate_.end()) return false;
-    const Side side = loc->second.first;
-    const int64_t price = loc->second.second;
+  /** Rest an order with a caller-chosen id at the back of its level's queue. */
+  bool add_resting(uint64_t id, Side side, int64_t price, int64_t qty) {
+    if (price <= 0 || qty <= 0) return false;
+    if (locate_.count(id) != 0) return false;
     auto& book = side == Side::Buy ? bids_ : asks_;
-
     auto it = level_bound(book, side, price);
-    if (it == book.end() || it->price != price) return false;
+    if (it == book.end() || it->price != price) it = book.insert(it, Level{price, {}});
+    it->orders.push_back({id, qty});
+    locate_.emplace(id, std::make_pair(side, price));
+    return true;
+  }
 
-    auto& q = it->orders;
-    for (auto o = q.begin(); o != q.end(); ++o) {
-      if (o->id == id) {
-        q.erase(o);
-        if (q.empty()) book.erase(it);
-        locate_.erase(loc);
-        return true;
-      }
-    }
-    return false;
+  /** Trade shares out of a specific resting order. Returns the trade price. */
+  std::optional<int64_t> execute(uint64_t id, int64_t qty) {
+    if (qty <= 0) return std::nullopt;
+    Found f = find(id);
+    if (!f.ok() || qty > f.open->qty) return std::nullopt;
+    const int64_t price = f.level->price;
+    f.open->qty -= qty;
+    if (f.open->qty == 0) erase_open(f);
+    last_trade_price_ = price;
+    return price;
+  }
+
+  /** Shed shares without losing queue position; shedding them all removes. */
+  bool reduce(uint64_t id, int64_t qty) {
+    if (qty <= 0) return false;
+    Found f = find(id);
+    if (!f.ok() || qty > f.open->qty) return false;
+    f.open->qty -= qty;
+    if (f.open->qty == 0) erase_open(f);
+    return true;
+  }
+
+  /** Remove a resting order outright. Returns true if it was resting. */
+  bool remove(uint64_t id) {
+    Found f = find(id);
+    if (!f.ok()) return false;
+    erase_open(f);
+    return true;
+  }
+
+  /** Remove old_id and rest new_id at the back of its (possibly new) level —
+      priority is lost by design, matching exchange replace semantics. */
+  bool replace(uint64_t old_id, uint64_t new_id, int64_t price, int64_t qty) {
+    const auto loc = locate_.find(old_id);
+    if (loc == locate_.end()) return false;
+    if (new_id != old_id && locate_.count(new_id) != 0) return false;
+    if (price <= 0 || qty <= 0) return false;
+    const Side side = loc->second.first;
+    remove(old_id);
+    add_resting(new_id, side, price, qty);
+    return true;
   }
 
  private:
-  SubmitResult submit(Side side, bool is_market, int64_t price, int64_t qty) {
-    if (qty <= 0) throw std::invalid_argument("qty must be a positive integer");
+  // A located order: the book side, the level, and the entry itself. Iterators
+  // stay valid only until the next event — find, act, discard.
+  struct Found {
+    std::vector<Level>* book = nullptr;
+    std::vector<Level>::iterator level;
+    std::deque<Open>::iterator open;
+    std::unordered_map<uint64_t, std::pair<Side, int64_t>>::iterator loc;
+    bool ok() const { return book != nullptr; }
+  };
 
-    SubmitResult res;
-    res.order_id = next_id_++;
-
-    auto& against = side == Side::Buy ? asks_ : bids_;
-    const auto crosses = [&](const Level& l) {
-      if (is_market) return true;
-      return side == Side::Buy ? l.price <= price : l.price >= price;
-    };
-
-    int64_t remaining = qty;
-    while (remaining > 0 && !against.empty() && crosses(against.front())) {
-      Level& lvl = against.front();
-      Open& maker = lvl.orders.front();
-      const int64_t traded = std::min(remaining, maker.qty);
-      maker.qty -= traded;
-      remaining -= traded;
-
-      res.fills.push_back({lvl.price, traded, side, maker.id, res.order_id});
-      last_trade_price_ = lvl.price;
-
-      if (maker.qty == 0) {
-        locate_.erase(maker.id);
-        lvl.orders.pop_front();
-        if (lvl.orders.empty()) against.erase(against.begin());
+  Found find(uint64_t id) {
+    Found f;
+    const auto loc = locate_.find(id);
+    if (loc == locate_.end()) return f;
+    auto& book = loc->second.first == Side::Buy ? bids_ : asks_;
+    const auto it = level_bound(book, loc->second.first, loc->second.second);
+    if (it == book.end() || it->price != loc->second.second) return f;
+    for (auto o = it->orders.begin(); o != it->orders.end(); ++o) {
+      if (o->id == id) {
+        f.book = &book;
+        f.level = it;
+        f.open = o;
+        f.loc = loc;
+        return f;
       }
     }
-
-    if (remaining > 0 && !is_market) {
-      rest(side, price, remaining, res.order_id);
-      res.rested_qty = remaining;
-    }
-    return res;
+    return f;
   }
 
-  void rest(Side side, int64_t price, int64_t qty, uint64_t id) {
-    auto& book = side == Side::Buy ? bids_ : asks_;
-    auto it = level_bound(book, side, price);
-    if (it != book.end() && it->price == price) {
-      it->orders.push_back({id, qty});
-    } else {
-      it = book.insert(it, Level{price, {}});
-      it->orders.push_back({id, qty});
-    }
-    locate_.emplace(id, std::make_pair(side, price));
+  void erase_open(Found& f) {
+    f.level->orders.erase(f.open);
+    if (f.level->orders.empty()) f.book->erase(f.level);
+    locate_.erase(f.loc);
   }
 
   /** Binary search over best-first levels: bids descend, asks ascend. */
@@ -198,7 +226,6 @@ class OrderBook {
   std::vector<Level> bids_;  // best-first: descending price
   std::vector<Level> asks_;  // best-first: ascending price
   std::unordered_map<uint64_t, std::pair<Side, int64_t>> locate_;
-  uint64_t next_id_ = 1;
   std::optional<int64_t> last_trade_price_;
 };
 

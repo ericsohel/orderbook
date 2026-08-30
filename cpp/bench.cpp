@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "hist.hpp"
-#include "orderbook.hpp"
+#include "matching.hpp"
 
 namespace {
 
@@ -80,7 +80,7 @@ Workload generate(long long total, uint64_t seed) {
   std::uniform_int_distribution<int> take_d(0, 9);    // 1 in 10 limits takes liquidity
   std::uniform_int_distribution<int> drift_d(-1, 1);
 
-  ob::OrderBook book;
+  ob::MatchingEngine book;
   int64_t fair = 10'000;
 
   // What is actually still on the book, and a vector to sample from. Orders
@@ -185,7 +185,7 @@ Workload generate(long long total, uint64_t seed) {
 
 // Returns the fill count so both passes observe the result — otherwise the
 // compiler is free to decide the work is dead.
-inline long long apply(ob::OrderBook& book, const Op& op) {
+inline long long apply(ob::MatchingEngine& book, const Op& op) {
   switch (op.kind) {
     case Kind::Limit:
       return static_cast<long long>(
@@ -199,7 +199,7 @@ inline long long apply(ob::OrderBook& book, const Op& op) {
   return 0;
 }
 
-bool verify(const ob::OrderBook& book, const Workload& w, long long fills, const char* pass) {
+bool verify(const ob::MatchingEngine& book, const Workload& w, long long fills, const char* pass) {
   const size_t bids = book.level_count(ob::Side::Buy);
   const size_t asks = book.level_count(ob::Side::Sell);
   if (fills == w.fills && bids == w.bid_levels && asks == w.ask_levels) return true;
@@ -254,7 +254,7 @@ TimerInfo calibrate() {
 }
 
 double run_throughput(const Workload& w, long long warmup) {
-  ob::OrderBook book;
+  ob::MatchingEngine book;
   long long fills = 0;
   const auto& ops = w.ops;
 
@@ -274,7 +274,7 @@ double run_throughput(const Workload& w, long long warmup) {
 // every sub-tick op down to zero and report a mean far below the truth.
 void run_latency(const Workload& w, long long warmup, bench::Histogram* by_kind,
                  bench::Histogram& all) {
-  ob::OrderBook book;
+  ob::MatchingEngine book;
   long long fills = 0;
   const auto& ops = w.ops;
 
@@ -348,7 +348,7 @@ void run_cancel_scaling() {
   std::printf("  %11s %10s %12s\n", "per level", "cancels", "ns/cancel");
 
   for (const int per_level : {1, 4, 16, 64, 256, 1024}) {
-    ob::OrderBook book;
+    ob::MatchingEngine book;
     std::vector<uint64_t> ids;
     ids.reserve(static_cast<size_t>(kLevels) * static_cast<size_t>(per_level));
 
