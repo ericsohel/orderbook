@@ -7,6 +7,11 @@
 // speed; this will not. When the two disagree, this one is right by definition,
 // and the diff is a bug report with a seed attached.
 //
+// M3 adds the event API (add_resting, execute, reduce, remove, replace) here
+// in the same spirit: full linear scans, no locate shortcuts on the read path,
+// nothing shared with the engine's implementation. Semantics — return values,
+// refusal conditions, FIFO effects — mirror the engine's contract exactly.
+//
 // It duplicates rather than shares code on purpose. A shared helper is a place
 // for one mistake to live in both books at once, which is the single failure
 // mode a differential test is bought to prevent.
@@ -142,7 +147,103 @@ class OrderBook {
     return false;
   }
 
+  // ── events ─────────────────────────────────────────────────────────────────
+  // Naive by design: every by-id event walks both sides until it finds the
+  // order. A refused event (false / nullopt) leaves the book untouched.
+
+  bool add_resting(uint64_t id, Side side, int64_t price, int64_t qty) {
+    if (price <= 0 || qty <= 0) return false;
+    if (has(id)) return false;
+    rest(side, price, qty, id);
+    return true;
+  }
+
+  std::optional<int64_t> execute(uint64_t id, int64_t qty) {
+    if (qty <= 0) return std::nullopt;
+    for (auto* book : {&bids_, &asks_}) {
+      for (auto lvl = book->begin(); lvl != book->end(); ++lvl) {
+        for (auto o = lvl->orders.begin(); o != lvl->orders.end(); ++o) {
+          if (o->id != id) continue;
+          if (qty > o->qty) return std::nullopt;
+          const int64_t price = lvl->price;
+          o->qty -= qty;
+          if (o->qty == 0) {
+            lvl->orders.erase(o);
+            if (lvl->orders.empty()) book->erase(lvl);
+            locate_.erase(id);
+          }
+          last_trade_price_ = price;
+          return price;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  bool reduce(uint64_t id, int64_t qty) {
+    if (qty <= 0) return false;
+    for (auto* book : {&bids_, &asks_}) {
+      for (auto lvl = book->begin(); lvl != book->end(); ++lvl) {
+        for (auto o = lvl->orders.begin(); o != lvl->orders.end(); ++o) {
+          if (o->id != id) continue;
+          if (qty > o->qty) return false;
+          o->qty -= qty;
+          if (o->qty == 0) {
+            lvl->orders.erase(o);
+            if (lvl->orders.empty()) book->erase(lvl);
+            locate_.erase(id);
+          }
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool remove(uint64_t id) {
+    for (auto* book : {&bids_, &asks_}) {
+      for (auto lvl = book->begin(); lvl != book->end(); ++lvl) {
+        for (auto o = lvl->orders.begin(); o != lvl->orders.end(); ++o) {
+          if (o->id != id) continue;
+          lvl->orders.erase(o);
+          if (lvl->orders.empty()) book->erase(lvl);
+          locate_.erase(id);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool replace(uint64_t old_id, uint64_t new_id, int64_t price, int64_t qty) {
+    std::optional<Side> side;
+    for (const auto* book : {&bids_, &asks_}) {
+      for (const auto& lvl : *book) {
+        for (const auto& o : lvl.orders) {
+          if (o.id == old_id) side = book == &bids_ ? Side::Buy : Side::Sell;
+        }
+      }
+    }
+    if (!side) return false;
+    if (new_id != old_id && has(new_id)) return false;
+    if (price <= 0 || qty <= 0) return false;
+    remove(old_id);
+    rest(*side, price, qty, new_id);
+    return true;
+  }
+
  private:
+  bool has(uint64_t id) const {
+    for (const auto* book : {&bids_, &asks_}) {
+      for (const auto& lvl : *book) {
+        for (const auto& o : lvl.orders) {
+          if (o.id == id) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   SubmitResult submit(Side side, bool is_market, int64_t price, int64_t qty) {
     if (qty <= 0) throw std::invalid_argument("qty must be a positive integer");
 

@@ -19,7 +19,7 @@ test: tests hist_tests
 	./tests
 	./hist_tests
 
-tests: tests.cpp orderbook.hpp
+tests: tests.cpp orderbook.hpp matching.hpp
 	$(CXX) $(CXXFLAGS) -O2 tests.cpp -o tests
 
 hist_tests: hist_tests.cpp hist.hpp
@@ -28,7 +28,7 @@ hist_tests: hist_tests.cpp hist.hpp
 bench: bench_bin
 	./bench_bin
 
-bench_bin: bench.cpp orderbook.hpp hist.hpp
+bench_bin: bench.cpp orderbook.hpp matching.hpp hist.hpp
 	$(CXX) $(CXXFLAGS) -O3 -DNDEBUG bench.cpp -o bench_bin
 
 fuzz: fuzz_bin
@@ -39,7 +39,7 @@ fuzz: fuzz_bin
 fuzz-smoke: fuzz_bin
 	./fuzz_bin --ops 20000
 
-fuzz_bin: fuzz.cpp orderbook.hpp reference.hpp
+fuzz_bin: fuzz.cpp orderbook.hpp matching.hpp reference.hpp
 	$(CXX) $(CXXFLAGS) -O2 fuzz.cpp -o fuzz_bin
 
 clean:

@@ -20,12 +20,12 @@ about 154 orders to a price.
 ```
 Apple M5 (arm64), Apple clang 21, -O3 -DNDEBUG, 2,000,000 ops after 100,000 warmup:
 
-  9.9 M ops/s · 99 ns mean per op        (median of 5 runs; 8.9-9.9 across runs)
+  19.2 M ops/s · 52 ns mean per op       (median of 5 runs; 18.6-19.8 across runs)
 
   op        mean     p50     p90     p99   p99.9
-  limit       56     <41     151     318     524
-  cancel     112     109     151     193     235
-  market     104      67     235     442     612
+  limit      <41     <41      67     192     317
+  cancel     <41     <41     <41     108     234
+  market      76      66     150     277     441
 ```
 
 `make -C cpp bench` reproduces it; `--ops` and `--seed` vary the run. CI runs
@@ -51,8 +51,9 @@ something other than the engine:
   millions of samples but not out of a single percentile, so anything under one
   tick prints as `<41` rather than a fabricated number.
 - **Cancel is measured in bulk against depth**, since it is too fast to time
-  individually: 55 ns at 16 orders per price, 80 ns at 256, 170 ns at 1024 —
-  the FIFO scan showing up as depth grows.
+  individually: 16 ns at 16 orders per price, 16 ns at 256, 23 ns at 1024 —
+  flat where the pre-M3 queue scan climbed with depth (59, 89 and 259 ns on
+  the same sweep).
 - **Both passes are verified before anything prints.** Each replay is checked
   against the generator's fill count and final book shape; a divergence fails
   the run instead of publishing a number for a workload that never happened.
@@ -65,10 +66,10 @@ comparable, and the old one should not be quoted.
 
 ## Usage
 
-**C++** (header-only — `#include "cpp/orderbook.hpp"`):
+**C++** (header-only — `#include "cpp/matching.hpp"`):
 
 ```cpp
-ob::OrderBook book;
+ob::MatchingEngine book;
 book.submit_limit(ob::Side::Sell, 101, 5);          // rests
 auto r = book.submit_limit(ob::Side::Buy, 103, 3);  // crosses
 // r.fills[0].price == 101 — the taker gets price improvement
@@ -76,6 +77,11 @@ book.submit_market(ob::Side::Sell, 10);             // IOC, walks the bids
 book.cancel(r.order_id);
 book.best_bid(); book.best_ask(); book.mid(); book.depth(ob::Side::Buy);
 ```
+
+The structure underneath (`cpp/orderbook.hpp`) is usable on its own: it
+applies feed-style events — `add_resting`, `execute`, `reduce`, `remove`,
+`replace` — with caller-chosen ids and no matching policy, which is the
+interface an exchange-feed replay wants. See `DESIGN.md`.
 
 **JavaScript** (`engine.js`, runs in Node and the browser):
 
@@ -112,11 +118,19 @@ book.depth(10); // [[price, aggregatedQty], …] per side, best-first
 
 ## Design
 
-Both implementations use the same layout: levels in two best-first sorted arrays (bids descending, asks
-ascending), each level a FIFO queue of orders. Binary search gives
-O(log L) level lookup/insert over L price levels; best-of-book is O(1);
-each fill is O(1) amortized. An id → location map makes cancels O(log L)
-instead of a scan. No allocations beyond the orders themselves.
+The C++ side splits in two. `orderbook.hpp` is the structure: resting orders
+in an arena (one vector pool, free list, 32-bit handles) chained into an
+intrusive doubly-linked FIFO per price level, with a sorted (price, handle)
+index per side. `matching.hpp` is the policy: it assigns ids, walks the
+opposite side while an order crosses, and expresses every decision through
+the book's event API — the same five events an exchange feed delivers. Every
+by-id operation is a hash lookup and an unlink: O(1), measured flat against
+queue depth. The full story, including what each operation costs and the one
+honest asterisk, is in [DESIGN.md](DESIGN.md).
+
+The JS engine keeps the simple fused layout — best-first sorted arrays, plain
+FIFO queues — because it exists to be read next to the browser demo, not to
+be fast.
 
 `bots.js` (market maker + noise trader) exists for the live demo and isn't
 part of the engine.
@@ -139,10 +153,13 @@ whose instrument quietly misreports is worse than one that does not exist.
 ### Differential fuzzing
 
 Twelve cases are twelve cases. `make -C cpp fuzz` generates a seeded op stream
-under five workload profiles — calm quoting, a crossing storm into a thin book,
+under six workload profiles — calm quoting, a crossing storm into a thin book,
 six thousand orders queued across just two prices, a stream where two ops in
-five are cancels with a third of those aimed at dead ids, and a book with more
-than two hundred live levels a side — and after **every op** compares three
+five are cancels with a third of those aimed at dead ids, a book with more
+than two hundred live levels a side, and an events profile that plays the
+exchange: it drives the book's event API directly with adds under chosen ids,
+partial executes, reduces, deletes, replaces, and a deliberate share of events
+the book must refuse untouched — and after **every op** compares three
 things:
 
 - **the engine against `reference.hpp`**, a verbatim copy of the book frozen
@@ -170,7 +187,8 @@ them — at op 4 and at op 14.
 ```
 Apple M5 (arm64), Apple clang 21, -O2:
 
-  50,000,000 ops across the five profiles · 28.0M fills · no divergence · 208s
+  50,000,000 ops across the five op profiles · 28.0M fills · no divergence · 208s
+   5,000,000 events driven at the book directly · no divergence · 160s
 ```
 
 CI runs 2M ops on a fresh seed every push — so the net widens with each one

@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "orderbook.hpp"
+#include "matching.hpp"
 
 static int failures = 0;
 static int checks = 0;
@@ -18,11 +18,11 @@ static int checks = 0;
     }                                                                  \
   } while (0)
 
-using ob::OrderBook;
+using ob::MatchingEngine;
 using ob::Side;
 
 static void resting_orders_populate_depth() {
-  OrderBook b;
+  MatchingEngine b;
   b.submit_limit(Side::Buy, 99, 5);
   b.submit_limit(Side::Sell, 101, 7);
   CHECK(b.best_bid() == 99);
@@ -33,7 +33,7 @@ static void resting_orders_populate_depth() {
 }
 
 static void crossing_limit_fills_at_maker_price() {
-  OrderBook b;
+  MatchingEngine b;
   b.submit_limit(Side::Sell, 100, 5);
   auto r = b.submit_limit(Side::Buy, 105, 5);
   CHECK(r.fills.size() == 1);
@@ -43,7 +43,7 @@ static void crossing_limit_fills_at_maker_price() {
 }
 
 static void price_priority() {
-  OrderBook b;
+  MatchingEngine b;
   auto cheap = b.submit_limit(Side::Sell, 100, 1).order_id;
   auto rich = b.submit_limit(Side::Sell, 102, 1).order_id;
   auto r = b.submit_limit(Side::Buy, 102, 2);
@@ -53,7 +53,7 @@ static void price_priority() {
 }
 
 static void time_priority_fifo() {
-  OrderBook b;
+  MatchingEngine b;
   auto first = b.submit_limit(Side::Sell, 100, 3).order_id;
   auto second = b.submit_limit(Side::Sell, 100, 3).order_id;
   auto r = b.submit_limit(Side::Buy, 100, 4);
@@ -63,7 +63,7 @@ static void time_priority_fifo() {
 }
 
 static void partial_fill_rests_remainder() {
-  OrderBook b;
+  MatchingEngine b;
   b.submit_limit(Side::Sell, 100, 2);
   auto r = b.submit_limit(Side::Buy, 100, 5);
   CHECK(r.fills.size() == 1 && r.fills[0].qty == 2);
@@ -73,7 +73,7 @@ static void partial_fill_rests_remainder() {
 }
 
 static void market_walks_multiple_levels() {
-  OrderBook b;
+  MatchingEngine b;
   b.submit_limit(Side::Sell, 100, 2);
   b.submit_limit(Side::Sell, 101, 2);
   b.submit_limit(Side::Sell, 102, 2);
@@ -86,7 +86,7 @@ static void market_walks_multiple_levels() {
 }
 
 static void market_on_empty_book_is_ioc() {
-  OrderBook b;
+  MatchingEngine b;
   auto r = b.submit_market(Side::Buy, 5);
   CHECK(r.fills.empty());
   CHECK(r.rested_qty == 0);
@@ -94,7 +94,7 @@ static void market_on_empty_book_is_ioc() {
 }
 
 static void cancel_removes_and_empties_level() {
-  OrderBook b;
+  MatchingEngine b;
   auto id = b.submit_limit(Side::Buy, 99, 5).order_id;
   CHECK(b.cancel(id));
   CHECK(!b.best_bid().has_value());
@@ -102,7 +102,7 @@ static void cancel_removes_and_empties_level() {
 }
 
 static void cancel_preserves_fifo() {
-  OrderBook b;
+  MatchingEngine b;
   auto a = b.submit_limit(Side::Sell, 100, 1).order_id;
   auto bb = b.submit_limit(Side::Sell, 100, 1).order_id;
   auto c = b.submit_limit(Side::Sell, 100, 1).order_id;
@@ -114,7 +114,7 @@ static void cancel_preserves_fifo() {
 }
 
 static void mid_fallbacks() {
-  OrderBook b;
+  MatchingEngine b;
   CHECK(!b.mid().has_value());
   b.submit_limit(Side::Buy, 98, 1);
   CHECK(b.mid() == 98.0);
@@ -123,7 +123,7 @@ static void mid_fallbacks() {
 }
 
 static void fills_carry_maker_and_taker_ids() {
-  OrderBook b;
+  MatchingEngine b;
   auto m1 = b.submit_limit(Side::Sell, 100, 2).order_id;
   auto m2 = b.submit_limit(Side::Sell, 101, 2).order_id;
   auto r = b.submit_limit(Side::Buy, 101, 3);
@@ -133,7 +133,7 @@ static void fills_carry_maker_and_taker_ids() {
 }
 
 static void invalid_orders_throw() {
-  OrderBook b;
+  MatchingEngine b;
   bool threw = false;
   try { b.submit_limit(Side::Buy, 100, 0); } catch (const std::invalid_argument&) { threw = true; }
   CHECK(threw);
