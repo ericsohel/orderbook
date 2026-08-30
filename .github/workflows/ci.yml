@@ -35,7 +35,7 @@ jobs:
       # something no earlier push covered. The seed prints at the top of the
       # output and replays the run exactly, so a one-off failure is still a
       # reproducible one.
-      - name: Differential fuzz (2M ops, fresh seed)
+      - name: Differential fuzz (2.4M ops across six profiles, fresh seed)
         run: make -C cpp fuzz
 
   sanitizers:
