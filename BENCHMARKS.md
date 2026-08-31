@@ -30,3 +30,21 @@ against the naive oracle, which is what a hand-rolled hash map has to prove.
 Post-change profile: `libsystem_malloc` is gone from the top of the stack;
 the new leader is `_platform_memmove` from the sorted level-index vector
 shifting on level churn (~12% of the pass). That is the next experiment.
+
+## 2026-08-31 — level index worst-first: touch churn at the vector's back
+
+**Hypothesis (post-HandleMap profile):** with the allocator gone,
+`_platform_memmove` led the actionable costs (~12% of the apply pass) —
+the per-side (price, handle) index was sorted best-first, so every level
+that appeared or emptied near the touch shifted the whole vector. Levels
+churn overwhelmingly near the touch. Sorted worst-first, that churn is
+push_back/pop_back; a deep insert still shifts and still doesn't matter.
+
+| | before | after |
+|---|---|---|
+| bench throughput | 22.5 M ops/s | 24.3 M ops/s (24.0–24.4) |
+| replay parse+apply | 22.5s · 11.9 M msgs/s | 20.5s · 13.1 M msgs/s |
+
+**Verdict: merged.** Same acceptance gate: full fuzz clean, both
+sanitizers, integrity all zero on the day. M5 running total: the replay
+went 41s → 20.5s (6.6 → 13.1 M msgs/s) in two profile-guided changes.

@@ -142,10 +142,10 @@ class OrderBook {
   // ── queries ────────────────────────────────────────────────────────────────
 
   std::optional<int64_t> best_bid() const {
-    return bids_.empty() ? std::nullopt : std::optional<int64_t>(bids_.front().price);
+    return bids_.empty() ? std::nullopt : std::optional<int64_t>(bids_.back().price);
   }
   std::optional<int64_t> best_ask() const {
-    return asks_.empty() ? std::nullopt : std::optional<int64_t>(asks_.front().price);
+    return asks_.empty() ? std::nullopt : std::optional<int64_t>(asks_.back().price);
   }
 
   std::optional<int64_t> spread() const {
@@ -168,7 +168,7 @@ class OrderBook {
   std::optional<Top> front(Side side) const {
     const auto& refs = side == Side::Buy ? bids_ : asks_;
     if (refs.empty()) return std::nullopt;
-    const Order& o = orders_[levels_[refs.front().level].head];
+    const Order& o = orders_[levels_[refs.back().level].head];
     return Top{o.id, o.price, o.qty};
   }
 
@@ -185,11 +185,12 @@ class OrderBook {
     std::vector<std::pair<int64_t, int64_t>> out;
     out.reserve(std::min(levels, refs.size()));
     for (size_t i = 0; i < refs.size() && i < levels; ++i) {
+      const LevelRef& ref = refs[refs.size() - 1 - i];  // stored worst-first
       int64_t total = 0;
-      for (uint32_t h = levels_[refs[i].level].head; h != kNone; h = orders_[h].next) {
+      for (uint32_t h = levels_[ref.level].head; h != kNone; h = orders_[h].next) {
         total += orders_[h].qty;
       }
-      out.emplace_back(refs[i].price, total);
+      out.emplace_back(ref.price, total);
     }
     return out;
   }
@@ -356,17 +357,17 @@ class OrderBook {
     locate_.erase_at(loc);
   }
 
-  /** Binary search over best-first levels: bids descend, asks ascend. */
+  /** Binary search over worst-first levels: bids ascend, asks descend. */
   static std::vector<LevelRef>::iterator level_bound(std::vector<LevelRef>& refs, Side side,
                                                      int64_t price) {
     return std::lower_bound(
         refs.begin(), refs.end(), price, [side](const LevelRef& l, int64_t p) {
-          return side == Side::Buy ? l.price > p : l.price < p;
+          return side == Side::Buy ? l.price < p : l.price > p;
         });
   }
 
-  std::vector<LevelRef> bids_;  // best-first: descending price
-  std::vector<LevelRef> asks_;  // best-first: ascending price
+  std::vector<LevelRef> bids_;  // worst-first: ascending price, best at the back
+  std::vector<LevelRef> asks_;  // worst-first: descending price, best at the back
   std::vector<Order> orders_;   // arena; free list through Order::next
   std::vector<Level> levels_;   // arena; free list through Level::head
   uint32_t free_order_ = kNone;
