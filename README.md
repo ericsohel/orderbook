@@ -26,7 +26,7 @@ Apple M5 (arm64), Apple clang 21, -O3 -DNDEBUG:
   268,744,780 messages · 17.0 h of tape · 8,906 symbols
   peak 1,924,078 live orders across the market at once
 
-  parse+apply   41s · 6.6 M msgs/s      (stable across runs)
+  parse+apply  20.5s · 13.1 M msgs/s    (stable across runs)
   parse-only   4-10s · 28-67 M msgs/s   (page-cache dependent; the honest
                                          number is the range, not the best run)
 
@@ -62,12 +62,12 @@ about 154 orders to a price.
 ```
 Apple M5 (arm64), Apple clang 21, -O3 -DNDEBUG, 2,000,000 ops after 100,000 warmup:
 
-  19.2 M ops/s · 52 ns mean per op       (median of 5 runs; 18.6-19.8 across runs)
+  24.3 M ops/s · 41 ns mean per op       (median of 5 runs; 24.0-24.4 across runs)
 
   op        mean     p50     p90     p99   p99.9
-  limit      <41     <41      67     192     317
-  cancel     <41     <41     <41     108     234
-  market      76      66     150     277     441
+  limit      <41     <41      71     155     197
+  cancel     <41     <41     <41     <41      72
+  market      68      71     113     197     282
 ```
 
 `make -C cpp bench` reproduces it; `--ops` and `--seed` vary the run. CI runs
@@ -93,9 +93,9 @@ something other than the engine:
   millions of samples but not out of a single percentile, so anything under one
   tick prints as `<41` rather than a fabricated number.
 - **Cancel is measured in bulk against depth**, since it is too fast to time
-  individually: 16 ns at 16 orders per price, 16 ns at 256, 23 ns at 1024 —
+  individually: 12 ns at 16 orders per price, 11 ns at 256, 13 ns at 1024 —
   flat where the pre-M3 queue scan climbed with depth (59, 89 and 259 ns on
-  the same sweep).
+  the same sweep). BENCHMARKS.md logs how each number moved and why.
 - **Both passes are verified before anything prints.** Each replay is checked
   against the generator's fill count and final book shape; a divergence fails
   the run instead of publishing a number for a workload that never happened.
