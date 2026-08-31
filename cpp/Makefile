@@ -48,3 +48,7 @@ fuzz_bin: fuzz.cpp orderbook.hpp matching.hpp reference.hpp
 
 clean:
 	rm -f tests hist_tests itch_tests bench_bin fuzz_bin replay_bin
+
+replay: replay_bin
+replay_bin: replay.cpp itch.hpp orderbook.hpp
+	$(CXX) $(CXXFLAGS) -O3 -DNDEBUG replay.cpp -o replay_bin
