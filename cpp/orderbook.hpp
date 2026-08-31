@@ -29,7 +29,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,6 +37,98 @@ namespace ob {
 enum class Side : uint8_t { Buy, Sell };
 
 inline Side opposite(Side s) { return s == Side::Buy ? Side::Sell : Side::Buy; }
+
+namespace detail {
+
+// Open-addressing id -> handle map: one flat array of 16-byte slots, linear
+// probing, backward-shift deletion, grown at half load. It replaced
+// std::unordered_map after the M5 profile put the node allocator and the
+// erase path at the top of the replay — a chained map pays one heap
+// allocation per resting order and a pointer chase per lookup, and this
+// workload adds and erases a hundred million times a day. Key 0 is the empty
+// sentinel, so 0 is not a valid order id — enforced at add_resting.
+//
+// Deletion is the textbook backward shift (Knuth 6.4, algorithm R): walk the
+// cluster after the hole and move back every entry whose home slot means the
+// hole would orphan it. No tombstones to accumulate, no rehash debt; probes
+// stay as short as the load factor promises.
+class HandleMap {
+ public:
+  static constexpr size_t npos = static_cast<size_t>(-1);
+
+  size_t size() const { return size_; }
+
+  /** Slot of `key`, or npos. The slot stays valid until the next mutation. */
+  size_t find(uint64_t key) const {
+    if (slots_.empty()) return npos;
+    size_t i = home(key);
+    while (slots_[i].key != 0) {
+      if (slots_[i].key == key) return i;
+      i = (i + 1) & mask_;
+    }
+    return npos;
+  }
+
+  uint32_t value(size_t slot) const { return slots_[slot].val; }
+
+  /** False (and no change) if the key is already present. */
+  bool insert(uint64_t key, uint32_t val) {
+    if (slots_.empty() || size_ * 2 >= slots_.size()) grow();
+    size_t i = home(key);
+    while (slots_[i].key != 0) {
+      if (slots_[i].key == key) return false;
+      i = (i + 1) & mask_;
+    }
+    slots_[i] = {key, val};
+    ++size_;
+    return true;
+  }
+
+  void erase_at(size_t hole) {
+    size_t i = hole;
+    for (size_t j = (i + 1) & mask_; slots_[j].key != 0; j = (j + 1) & mask_) {
+      // Shift j back into the hole unless its home lies inside (i, j] — in
+      // cyclic terms: leave it only when the hole sits between home and j.
+      const size_t h = home(slots_[j].key);
+      if (((j - h) & mask_) >= ((j - i) & mask_)) {
+        slots_[i] = slots_[j];
+        i = j;
+      }
+    }
+    slots_[i] = {0, 0};
+    --size_;
+  }
+
+ private:
+  struct Slot {
+    uint64_t key;
+    uint32_t val;
+  };
+
+  size_t home(uint64_t key) const {
+    // Fibonacci-style mix so sequential ids spread across the table.
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 32;
+    return static_cast<size_t>(h) & mask_;
+  }
+
+  void grow() {
+    std::vector<Slot> old = std::move(slots_);
+    const size_t cap = old.empty() ? 16 : old.size() * 2;
+    slots_.assign(cap, {0, 0});
+    mask_ = cap - 1;
+    size_ = 0;
+    for (const Slot& s : old) {
+      if (s.key != 0) insert(s.key, s.val);
+    }
+  }
+
+  std::vector<Slot> slots_;
+  size_t mask_ = 0;
+  size_t size_ = 0;
+};
+
+}  // namespace detail
 
 class OrderBook {
  public:
@@ -83,9 +174,9 @@ class OrderBook {
 
   /** Remaining shares on a resting order, if it is resting at all. */
   std::optional<int64_t> order_qty(uint64_t id) const {
-    const auto loc = locate_.find(id);
-    if (loc == locate_.end()) return std::nullopt;
-    return orders_[loc->second].qty;
+    const size_t loc = locate_.find(id);
+    if (loc == detail::HandleMap::npos) return std::nullopt;
+    return orders_[locate_.value(loc)].qty;
   }
 
   /** Aggregated size per price level, best-first. */
@@ -115,10 +206,11 @@ class OrderBook {
   // matching engine treats its own bookkeeping going wrong as impossible; an
   // ITCH replay counts it as a feed-integrity violation).
 
-  /** Rest an order with a caller-chosen id at the back of its level's queue. */
+  /** Rest an order with a caller-chosen id at the back of its level's queue.
+      Id 0 is reserved as the locate map's empty sentinel and is refused. */
   bool add_resting(uint64_t id, Side side, int64_t price, int64_t qty) {
-    if (price <= 0 || qty <= 0) return false;
-    if (locate_.count(id) != 0) return false;
+    if (id == 0 || price <= 0 || qty <= 0) return false;
+    if (locate_.find(id) != detail::HandleMap::npos) return false;
 
     auto& refs = side == Side::Buy ? bids_ : asks_;
     auto it = level_bound(refs, side, price);
@@ -135,18 +227,20 @@ class OrderBook {
       lvl.head = h;
     }
     lvl.tail = h;
-    locate_.emplace(id, h);
+    locate_.insert(id, h);
     return true;
   }
 
   /** Trade shares out of a specific resting order. Returns the trade price. */
   std::optional<int64_t> execute(uint64_t id, int64_t qty) {
     if (qty <= 0) return std::nullopt;
-    const auto loc = locate_.find(id);
-    if (loc == locate_.end() || qty > orders_[loc->second].qty) return std::nullopt;
-    const int64_t price = orders_[loc->second].price;
-    orders_[loc->second].qty -= qty;
-    if (orders_[loc->second].qty == 0) erase(loc);
+    const size_t loc = locate_.find(id);
+    if (loc == detail::HandleMap::npos) return std::nullopt;
+    Order& o = orders_[locate_.value(loc)];
+    if (qty > o.qty) return std::nullopt;
+    const int64_t price = o.price;
+    o.qty -= qty;
+    if (o.qty == 0) erase(loc);
     last_trade_price_ = price;
     return price;
   }
@@ -154,17 +248,19 @@ class OrderBook {
   /** Shed shares without losing queue position; shedding them all removes. */
   bool reduce(uint64_t id, int64_t qty) {
     if (qty <= 0) return false;
-    const auto loc = locate_.find(id);
-    if (loc == locate_.end() || qty > orders_[loc->second].qty) return false;
-    orders_[loc->second].qty -= qty;
-    if (orders_[loc->second].qty == 0) erase(loc);
+    const size_t loc = locate_.find(id);
+    if (loc == detail::HandleMap::npos) return false;
+    Order& o = orders_[locate_.value(loc)];
+    if (qty > o.qty) return false;
+    o.qty -= qty;
+    if (o.qty == 0) erase(loc);
     return true;
   }
 
   /** Remove a resting order outright. Returns true if it was resting. */
   bool remove(uint64_t id) {
-    const auto loc = locate_.find(id);
-    if (loc == locate_.end()) return false;
+    const size_t loc = locate_.find(id);
+    if (loc == detail::HandleMap::npos) return false;
     erase(loc);
     return true;
   }
@@ -172,12 +268,13 @@ class OrderBook {
   /** Remove old_id and rest new_id at the back of its (possibly new) level —
       priority is lost by design, matching exchange replace semantics. */
   bool replace(uint64_t old_id, uint64_t new_id, int64_t price, int64_t qty) {
-    const auto loc = locate_.find(old_id);
-    if (loc == locate_.end()) return false;
-    if (new_id != old_id && locate_.count(new_id) != 0) return false;
+    const size_t loc = locate_.find(old_id);
+    if (loc == detail::HandleMap::npos) return false;
+    if (new_id == 0) return false;
+    if (new_id != old_id && locate_.find(new_id) != detail::HandleMap::npos) return false;
     if (price <= 0 || qty <= 0) return false;
-    const Side side = orders_[loc->second].side;
-    erase(loc);
+    const Side side = orders_[locate_.value(loc)].side;
+    remove(old_id);
     add_resting(new_id, side, price, qty);
     return true;
   }
@@ -242,8 +339,8 @@ class OrderBook {
 
   /** Unlink an order from its level's FIFO — O(1) — and drop the level's
       sorted-vector entry if the order was the last one on it. */
-  void erase(std::unordered_map<uint64_t, uint32_t>::iterator loc) {
-    const uint32_t h = loc->second;
+  void erase(size_t loc) {
+    const uint32_t h = locate_.value(loc);
     const Order& o = orders_[h];
     Level& lvl = levels_[o.level];
 
@@ -256,7 +353,7 @@ class OrderBook {
       free_level(o.level);
     }
     free_order(h);
-    locate_.erase(loc);
+    locate_.erase_at(loc);
   }
 
   /** Binary search over best-first levels: bids descend, asks ascend. */
@@ -274,7 +371,7 @@ class OrderBook {
   std::vector<Level> levels_;   // arena; free list through Level::head
   uint32_t free_order_ = kNone;
   uint32_t free_level_ = kNone;
-  std::unordered_map<uint64_t, uint32_t> locate_;  // id -> order handle
+  detail::HandleMap locate_;  // id -> order handle
   std::optional<int64_t> last_trade_price_;
 };
 
