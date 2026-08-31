@@ -5,6 +5,11 @@ node_modules/
 cpp/tests
 cpp/hist_tests
 cpp/bench_bin
+cpp/itch_tests
+cpp/replay_bin
 cpp/fuzz_bin
 # Debug-info bundles left by the sanitizer builds (-g)
 cpp/*.dSYM/
+
+# Market data — fetched by scripts/fetch_itch.sh, never committed
+data/

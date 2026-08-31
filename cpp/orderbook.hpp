@@ -107,6 +107,8 @@ class OrderBook {
     return (side == Side::Buy ? bids_ : asks_).size();
   }
 
+  size_t order_count() const { return locate_.size(); }
+
   // ── events ─────────────────────────────────────────────────────────────────
   // Malformed events are refused, not absorbed: a false / nullopt return means
   // the book did not change. The caller decides whether that is an error (the
