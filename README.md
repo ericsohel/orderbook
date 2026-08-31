@@ -1,9 +1,10 @@
 # orderbook
 
-> A limit order book and matching engine with price-time priority — the data
-> structure at the center of every exchange. A **C++17 performance core** and
-> a **JavaScript reference implementation** held to the same 12-case test
-> list. Zero dependencies in both.
+> A limit order book, matching engine, and **NASDAQ TotalView-ITCH 5.0 feed
+> handler** — the data structures at the center of every exchange, tested by
+> replaying a full real trading day through them. A **C++17 performance
+> core** and a **JavaScript reference implementation** held to the same
+> 12-case test list. Zero dependencies in both.
 
 ![ci](https://github.com/ericsohel/orderbook/actions/workflows/ci.yml/badge.svg)
 
@@ -11,7 +12,48 @@
 demo on my site runs the JS engine, unminified, with a market maker and a
 noise trader providing liquidity in $ERIC.
 
-## Performance — C++ engine
+## A full trading day, replayed
+
+`scripts/fetch_itch.sh` downloads the day Nasdaq publishes for exactly this
+purpose — 2019-12-30, `12302019.NASDAQ_ITCH50` (3.52 GB gzipped, 8.25 GB raw,
+sha256 of the .gz `ef03df46a27e6bda4dead017f84c2e3979df7211f02c7868b51d53fceb99c689`)
+— and `make -C cpp replay_bin && cpp/replay_bin data/12302019.NASDAQ_ITCH50`
+feeds all of it through the book:
+
+```
+Apple M5 (arm64), Apple clang 21, -O3 -DNDEBUG:
+
+  268,744,780 messages · 17.0 h of tape · 8,906 symbols
+  peak 1,924,078 live orders across the market at once
+
+  parse+apply   41s · 6.6 M msgs/s      (stable across runs)
+  parse-only   4-10s · 28-67 M msgs/s   (page-cache dependent; the honest
+                                         number is the range, not the best run)
+
+  integrity: unknown ref 0 · over-sized event 0 · duplicate add 0 · truncated 0
+```
+
+The integrity line is the claim: every execute, cancel, delete and replace on
+the tape referred to an order the book knew was resting, 268 million times in
+a row — the exchange's own matched stream replays exactly through this
+implementation. A violation exits nonzero; it is an assertion, not a
+statistic. The gap between the two throughput numbers is the cost of actually
+maintaining every order book on the market simultaneously, dominated by
+random access into ~1.9M live orders, not by the file.
+
+The replay also writes a per-symbol CSV (message counts, session
+time-weighted spread, closing BBO) and can tap one symbol's inside quote all
+day:
+
+![AAPL inside quote, 2019-12-30](docs/aapl-bbo-20191230.svg)
+
+Regenerate with `cpp/replay_bin … --bbo AAPL out.csv` and
+`scripts/plot_bbo.py` (a dev tool — Python and its plotting stack are not
+dependencies; the SVG is written by hand). CI never touches the 8 GB file:
+a synthetic ITCH encoder in the test suite round-trips every handled message
+type plus the malformed cases on every push.
+
+## Performance — the matching engine itself
 
 Deterministic mixed workload (seeded): 60% limit orders, 25% cancels, 15%
 market orders, against a book held near 8,000 resting orders — 52 price levels,
@@ -80,8 +122,9 @@ book.best_bid(); book.best_ask(); book.mid(); book.depth(ob::Side::Buy);
 
 The structure underneath (`cpp/orderbook.hpp`) is usable on its own: it
 applies feed-style events — `add_resting`, `execute`, `reduce`, `remove`,
-`replace` — with caller-chosen ids and no matching policy, which is the
-interface an exchange-feed replay wants. See `DESIGN.md`.
+`replace` — with caller-chosen ids and no matching policy. That event API is
+exactly what `cpp/itch.hpp` + `cpp/replay.cpp` drive with the real ITCH feed;
+the engine produces the same vocabulary the feed delivers. See `DESIGN.md`.
 
 **JavaScript** (`engine.js`, runs in Node and the browser):
 
@@ -143,7 +186,7 @@ run against both engines in CI on every push:
 
 ```bash
 npm test          # JS reference implementation (node:test)
-make -C cpp test  # C++ engine (43 checks) + histogram (263 checks)
+make -C cpp test  # C++ engine (43) + histogram (263) + ITCH round-trip (24)
 ```
 
 Both C++ suites build with `-Wall -Wextra -Werror`. The histogram behind the

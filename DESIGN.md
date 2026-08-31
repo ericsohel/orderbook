@@ -107,3 +107,43 @@ and to hold the C++ engine to the shared 12-case semantics, not to be fast.
 The reference oracle (`reference.hpp`) gained the five events implemented as
 full linear scans — obviously correct, never optimized, still sharing no code
 with the engine.
+
+## The feed handler (M4)
+
+ITCH 5.0 is a stream of length-prefixed messages: 2 bytes of big-endian
+length, then a payload whose first byte is the type. The reader walks the
+prefixes and hands out `(pointer, length)` views into the mmap'd file — no
+copies, no allocation, and unhandled message types cost exactly one length
+read to skip. A truncated tail stops the walk and is reported; a handler that
+rounds a corrupt file down to "done" cannot be trusted to count integrity
+violations.
+
+**Decoding is `memcpy` plus a byte swap, never `reinterpret_cast`.** The
+tempting version — `*(const uint32_t*)(p + 20)` — is undefined behavior
+twice over: the pointer is almost never suitably aligned, and reading bytes
+that are not a `uint32_t` through a `uint32_t` lvalue violates strict
+aliasing, which licenses the optimizer to reorder or delete the access. The
+boring version costs nothing: `memcpy` into a stack integer compiles to the
+same single load, and `__builtin_bswap32` to a single instruction. UBSan
+enforces the discipline in CI.
+
+**Stock locates are the day's own perfect hash.** The directory ('R')
+assigns every symbol a dense 1-based index for the day, and every subsequent
+message carries it, so "which book" is `books[locate]` — an array subscript.
+Hashing symbol names on a 268M-message day would be paying for a lookup the
+exchange already did.
+
+**Integrity counters are assertions, not statistics.** The exchange matched
+this stream before publishing it: every execute, cancel, delete and replace
+refers to an order it knows is resting. So an unknown ref, an over-sized
+event, a duplicate add or a truncated tail can only mean the parser or the
+book is wrong, and the replay exits nonzero rather than printing them as
+findings. Zero across the full day is the claim the repo makes; the counters
+are what make it checkable.
+
+**Two passes, one reader.** The parse-only pass decodes every handled field
+into a checksum (so the compiler cannot hollow it out) and reports what
+decoding costs by itself; it also warms the page cache, so the second,
+parse+apply pass measures the book rather than the disk. The difference
+between the two numbers is the price of maintaining every order book on the
+market simultaneously.
