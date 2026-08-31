@@ -75,13 +75,15 @@ Mapped map_file(const char* path) {
 struct SymStat {
   char name[9] = {0};
   long long msgs = 0;
-  // Time-weighted average spread over the stretches when both sides are
-  // quoted: sum of spread * ns held, and the ns held.
+  // Time-weighted average spread over the regular session, counting only the
+  // stretches when both sides are quoted: spread * ns held, and the ns held.
   double spread_ns = 0;
   double both_ns = 0;
   int64_t last_spread = 0;
   uint64_t last_ts = 0;
   bool last_valid = false;
+  int64_t close_bid = 0;  // snapshot at the market-close system event
+  int64_t close_ask = 0;
 };
 
 struct Counters {
@@ -269,6 +271,12 @@ int main(int argc, char** argv) {
 
   size_t live = 0, peak_live = 0;
   uint64_t first_ts = 0, last_ts = 0;
+  // The tape runs 04:00 to 20:05; spreads only mean something while the
+  // market is open, so the accumulator is gated on the 'Q' (open) and 'M'
+  // (close) system events, and closing BBO is the snapshot at 'M' — by the
+  // end of the tape the exchange has deleted every order and each book is
+  // honestly, uselessly empty.
+  bool in_session = false;
 
   itch::Reader r(f.data, f.size);
   itch::Message m;
@@ -281,6 +289,19 @@ int main(int argc, char** argv) {
     if (first_ts == 0) first_ts = ts;
     last_ts = ts;
 
+    if (t == 'S') {
+      const char code = itch::system_event(m);
+      if (code == 'Q') in_session = true;
+      if (code == 'M') {
+        in_session = false;
+        for (size_t i = 1; i < syms.size() && i < books.size(); ++i) {
+          const auto b = books[i].best_bid(), a = books[i].best_ask();
+          syms[i].close_bid = b ? *b : 0;
+          syms[i].close_ask = a ? *a : 0;
+        }
+      }
+      continue;
+    }
     if (t == 'R') {
       if (syms.size() <= loc) syms.resize(loc + 1);
       if (books.size() <= loc) books.resize(loc + 1);
@@ -302,7 +323,7 @@ int main(int argc, char** argv) {
     ++s.msgs;
 
     // Close out the spread that was standing since the last event, then apply.
-    if (s.last_valid) {
+    if (in_session && s.last_valid) {
       s.spread_ns += static_cast<double>(s.last_spread) * static_cast<double>(ts - s.last_ts);
       s.both_ns += static_cast<double>(ts - s.last_ts);
     }
@@ -362,11 +383,9 @@ int main(int argc, char** argv) {
       const SymStat& s = syms[i];
       if (s.msgs == 0) continue;
       const double twa = s.both_ns > 0 ? s.spread_ns / s.both_ns / 1e4 : 0;
-      const auto b = i < books.size() ? books[i].best_bid() : std::nullopt;
-      const auto a = i < books.size() ? books[i].best_ask() : std::nullopt;
       std::fprintf(out, "%zu,%s,%lld,%.4f,%.4f,%.4f\n", i, s.name, s.msgs, twa,
-                   b ? static_cast<double>(*b) / 1e4 : 0.0,
-                   a ? static_cast<double>(*a) / 1e4 : 0.0);
+                   static_cast<double>(s.close_bid) / 1e4,
+                   static_cast<double>(s.close_ask) / 1e4);
     }
     std::fclose(out);
     std::printf("csv         %s\n", csv_path);
