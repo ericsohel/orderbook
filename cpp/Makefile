@@ -15,15 +15,19 @@ endif
 
 .PHONY: test bench fuzz fuzz-smoke clean
 
-test: tests hist_tests
+test: tests hist_tests itch_tests
 	./tests
 	./hist_tests
+	./itch_tests
 
 tests: tests.cpp orderbook.hpp matching.hpp
 	$(CXX) $(CXXFLAGS) -O2 tests.cpp -o tests
 
 hist_tests: hist_tests.cpp hist.hpp
 	$(CXX) $(CXXFLAGS) -O2 hist_tests.cpp -o hist_tests
+
+itch_tests: itch_tests.cpp itch.hpp orderbook.hpp
+	$(CXX) $(CXXFLAGS) -O2 itch_tests.cpp -o itch_tests
 
 bench: bench_bin
 	./bench_bin
@@ -43,4 +47,4 @@ fuzz_bin: fuzz.cpp orderbook.hpp matching.hpp reference.hpp
 	$(CXX) $(CXXFLAGS) -O2 fuzz.cpp -o fuzz_bin
 
 clean:
-	rm -f tests hist_tests bench_bin fuzz_bin
+	rm -f tests hist_tests itch_tests bench_bin fuzz_bin replay_bin
